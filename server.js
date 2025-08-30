@@ -4,6 +4,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const { createWalletClient, createPublicClient, http, parseEther } = require('viem');
+const axios = require('axios');
 const { privateKeyToAccount } = require('viem/accounts');
 const { monadTestnet } = require('viem/chains');
 
@@ -13,7 +14,7 @@ const PORT = process.env.PORT || 3001;
 // Security middleware
 app.use(helmet());
 app.use(cors({
-  origin: ['https://yourusername.github.io', 'http://localhost:3000', 'http://127.0.0.1:5500'],
+  origin: ['https://your-railway-app.railway.app', 'https://yourusername.github.io', 'http://localhost:3000', 'http://127.0.0.1:5500'],
   credentials: true
 }));
 
@@ -38,6 +39,8 @@ for (const envVar of requiredEnvVars) {
 
 // Blockchain setup
 const account = privateKeyToAccount(process.env.PRIVATE_KEY);
+const monadGamesIdAccount = process.env.MONAD_GAMES_ID_PRIVATE_KEY ? privateKeyToAccount(process.env.MONAD_GAMES_ID_PRIVATE_KEY) : null;
+
 console.log(`teeest`, monadTestnet);
 const publicClient = createPublicClient({
   chain: monadTestnet,
@@ -49,6 +52,70 @@ const walletClient = createWalletClient({
   chain: monadTestnet,
   transport: http()
 });
+
+// Monad Games ID wallet client
+const monadGamesIdWalletClient = monadGamesIdAccount ? createWalletClient({
+  account: monadGamesIdAccount,
+  chain: monadTestnet,
+  transport: http()
+}) : null;
+
+// Monad Games ID contract ABI
+const MONAD_GAMES_ID_ABI = [
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "_game",
+        "type": "address"
+      },
+      {
+        "internalType": "string",
+        "name": "_name",
+        "type": "string"
+      },
+      {
+        "internalType": "string",
+        "name": "_image",
+        "type": "string"
+      },
+      {
+        "internalType": "string",
+        "name": "_url",
+        "type": "string"
+      }
+    ],
+    "name": "registerGame",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "_player",
+        "type": "address"
+      },
+      {
+        "internalType": "uint256",
+        "name": "_scoreAmount",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "_transactionAmount",
+        "type": "uint256"
+      }
+    ],
+    "name": "updatePlayerData",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  }
+];
+
+const MONAD_GAMES_ID_CONTRACT_ADDRESS = process.env.MONAD_GAMES_ID_CONTRACT || '0xceCBFF203C8B6044F52CE23D914A1bfD997541A4';
 
 // Smart contract ABI (complete ABI)
 const CONTRACT_ABI = [
@@ -342,7 +409,7 @@ app.post('/api/submit-scores', async (req, res) => {
       return res.status(400).json({ error: validation.error });
     }
     
-    const { sessionId, roundNumber, scores, gameValidationToken } = req.body;
+    const { sessionId, roundNumber, scores, gameValidationToken, monadGamesIdPlayers } = req.body;
     
     // Optional: Add additional validation logic here
     // For example, verify gameValidationToken if you implement it
@@ -372,6 +439,52 @@ app.post('/api/submit-scores', async (req, res) => {
     const receipt = await publicClient.waitForTransactionReceipt({ hash });
     
     console.log('Transaction confirmed:', receipt);
+
+    // Also submit to Monad Games ID if players have wallet addresses
+    let monadGamesIdResults = [];
+    if (monadGamesIdPlayers && Array.isArray(monadGamesIdPlayers) && monadGamesIdPlayers.length > 0) {
+      console.log('Submitting to Monad Games ID for players:', monadGamesIdPlayers);
+      
+      // Group players by wallet address and sum their scores
+      const walletScores = new Map();
+      
+      for (const player of monadGamesIdPlayers) {
+        if (player.walletAddress && player.score) {
+          const existing = walletScores.get(player.walletAddress) || { score: 0, transactions: 0 };
+          existing.score += Math.floor(player.score);
+          existing.transactions += 1;
+          walletScores.set(player.walletAddress, existing);
+        }
+      }
+      
+      // Submit each wallet's aggregated data
+      for (const [walletAddress, data] of walletScores) {
+        try {
+          const monadResult = await submitToMonadGamesId(
+            walletAddress,
+            data.score,
+            data.transactions
+          );
+          if (monadResult) {
+            monadGamesIdResults.push({
+              walletAddress,
+              scoreAmount: data.score,
+              transactionAmount: data.transactions,
+              ...monadResult
+            });
+          }
+        } catch (error) {
+          console.error(`Failed to submit to Monad Games ID for ${walletAddress}:`, error);
+          // Continue with other players even if one fails
+          monadGamesIdResults.push({
+            walletAddress,
+            error: error.message,
+            scoreAmount: data.score,
+            transactionAmount: data.transactions
+          });
+        }
+      }
+    }
     
     res.json({
       success: true,
@@ -379,7 +492,8 @@ app.post('/api/submit-scores', async (req, res) => {
       blockNumber: receipt.blockNumber.toString(),
       gasUsed: receipt.gasUsed.toString(),
       submittedAt: new Date().toISOString(),
-      playerCount: scores.length
+      playerCount: scores.length,
+      monadGamesIdResults: monadGamesIdResults.length > 0 ? monadGamesIdResults : undefined
     });
     
   } catch (error) {
@@ -540,20 +654,135 @@ app.get('/api/get-scores', async (req, res) => {
   }
 });
 
+// Helper function to submit scores to Monad Games ID
+async function submitToMonadGamesId(playerAddress, scoreAmount, transactionAmount) {
+  if (!monadGamesIdWalletClient) {
+    console.warn('Monad Games ID wallet not configured, skipping submission');
+    return null;
+  }
+
+  try {
+    console.log('Submitting to Monad Games ID:', {
+      player: playerAddress,
+      scoreAmount,
+      transactionAmount
+    });
+
+    const hash = await monadGamesIdWalletClient.writeContract({
+      address: MONAD_GAMES_ID_CONTRACT_ADDRESS,
+      abi: MONAD_GAMES_ID_ABI,
+      functionName: 'updatePlayerData',
+      args: [playerAddress, BigInt(scoreAmount), BigInt(transactionAmount)]
+    });
+
+    console.log('Monad Games ID transaction submitted:', hash);
+    
+    // Wait for confirmation
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    console.log('Monad Games ID transaction confirmed:', receipt);
+
+    return {
+      transactionHash: hash,
+      blockNumber: receipt.blockNumber.toString(),
+      gasUsed: receipt.gasUsed.toString()
+    };
+  } catch (error) {
+    console.error('Error submitting to Monad Games ID:', error);
+    throw error;
+  }
+}
+
+// Monad Games ID endpoints
+
+// Get username for a wallet address
+app.get('/api/monad-games-id/username/:walletAddress', async (req, res) => {
+  try {
+    const { walletAddress } = req.params;
+    
+    if (!walletAddress || !/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
+      return res.status(400).json({ error: 'Invalid wallet address' });
+    }
+
+    console.log(`Looking up username for wallet: ${walletAddress}`);
+    
+    const response = await axios.get(`https://monad-games-id-site.vercel.app/api/check-wallet?wallet=${walletAddress}`, {
+      timeout: 10000
+    });
+
+    res.json(response.data);
+  } catch (error) {
+    console.error('Error fetching username:', error);
+    
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+      return res.status(504).json({ error: 'Username service timeout' });
+    }
+    
+    res.status(500).json({
+      error: 'Failed to fetch username',
+      details: error.response?.data || error.message
+    });
+  }
+});
+
+// Verify player has Monad Games ID and return username
+app.post('/api/monad-games-id/verify-player', async (req, res) => {
+  try {
+    const { walletAddress } = req.body;
+    
+    if (!walletAddress || !/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
+      return res.status(400).json({ error: 'Invalid wallet address' });
+    }
+
+    console.log(`Verifying player: ${walletAddress}`);
+    
+    const response = await axios.get(`https://monad-games-id-site.vercel.app/api/check-wallet?wallet=${walletAddress}`, {
+      timeout: 10000
+    });
+
+    const userData = response.data;
+    
+    if (!userData.hasUsername) {
+      return res.json({
+        verified: false,
+        hasUsername: false,
+        registrationUrl: 'https://monad-games-id-site.vercel.app/',
+        message: 'Player needs to register a username with Monad Games ID'
+      });
+    }
+
+    res.json({
+      verified: true,
+      hasUsername: true,
+      username: userData.user.username,
+      walletAddress: userData.user.walletAddress,
+      userId: userData.user.id
+    });
+  } catch (error) {
+    console.error('Error verifying player:', error);
+    
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+      return res.status(504).json({ error: 'Verification service timeout' });
+    }
+    
+    res.status(500).json({
+      error: 'Failed to verify player',
+      details: error.response?.data || error.message
+    });
+  }
+});
+
 // Error handling middleware
 app.use((error, req, res, next) => {
   console.error('Unhandled error:', error);
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// Start server (only in development)
-if (process.env.NODE_ENV !== 'production') {
-  app.listen(PORT, () => {
-    console.log(`Backend server running on port ${PORT}`);
-    console.log(`Contract address: ${process.env.CONTRACT_ADDRESS}`);
-    console.log(`Owner address: ${account.address}`);
-  });
-}
+// Start server
+app.listen(PORT, () => {
+  console.log(`Backend server running on port ${PORT}`);
+  console.log(`Contract address: ${process.env.CONTRACT_ADDRESS}`);
+  console.log(`Owner address: ${account.address}`);
+});
 
-// Export for serverless
+// Export app for testing
 module.exports = app; 
